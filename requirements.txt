@@ -2,4 +2,4 @@ fastapi
 uvicorn
 httpx
 gTTS
-python-dotenv
+edge-tts
