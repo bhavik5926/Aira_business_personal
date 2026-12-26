@@ -11,13 +11,10 @@ BOT_NAME = "Aira"
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
 ALLOWED_CHAT_ID = str(os.getenv("ALLOWED_CHAT_ID", "")).strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 APPS_SCRIPT_WEBHOOK = os.getenv("APPS_SCRIPT_WEBHOOK", "").strip()
 
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
-GEMINI_URL = (
-    "https://generativelanguage.googleapis.com/v1beta/models/"
-    f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-)
 
 # In-memory pending drafts (production mein Google Sheet Pending_Approvals tab mein save karein)
 PENDING_DRAFTS = {}
@@ -36,14 +33,21 @@ Safety rule: Koi bhi email send, trade execution, ya permanent delete bina Sir k
 """
 
 
+def gemini_generate_url() -> str:
+    return (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+    )
+
+
 @app.api_route("/", methods=["GET", "HEAD"])
 async def root():
-    return {"status": "ok", "assistant": BOT_NAME}
+    return {"status": "ok", "assistant": BOT_NAME, "model": GEMINI_MODEL}
 
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
-    return {"status": "ok", "assistant": BOT_NAME}
+    return {"status": "ok", "assistant": BOT_NAME, "model": GEMINI_MODEL}
 
 
 @app.post("/webhook")
@@ -145,7 +149,7 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
         return
 
     # Save Business / Personal Note to Apps Script (optional sync)
-    if lower.startswith(("business:", "personal:", "b:", "p:")):
+    if lower.startswith(("business:", "personal:", "b:", "p:", "reminder:")):
         await sync_to_sheet("note", text)
 
     # General AI / Trading Pro / Check-in reply
@@ -166,7 +170,7 @@ async def ask_gemini(prompt: str) -> str:
     }
     try:
         async with httpx.AsyncClient(timeout=30) as client:
-            r = await client.post(GEMINI_URL, json=payload)
+            r = await client.post(gemini_generate_url(), json=payload)
             data = r.json()
             if "error" in data:
                 err = data["error"]
@@ -202,7 +206,7 @@ async def transcribe_with_gemini(audio_bytes: bytes) -> str:
     }
     try:
         async with httpx.AsyncClient(timeout=30) as client:
-            r = await client.post(GEMINI_URL, json=payload)
+            r = await client.post(gemini_generate_url(), json=payload)
             data = r.json()
             return (
                 data.get("candidates", [{}])[0]
