@@ -17,20 +17,20 @@ APPS_SCRIPT_WEBHOOK = os.getenv("APPS_SCRIPT_WEBHOOK", "").strip()
 
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
-# In-memory stores (production mein Apps Script sheet backup bhi rakha hai)
 PENDING_DRAFTS = {}
 VOICE_CACHE = {}
 
 SYSTEM_PROMPT = f"""
 Tum {BOT_NAME} ho — Sir ki smart, warm, aesthetic personal AI assistant.
 Hamesha "Sir" bolkar baat karo. Hinglish mein clear, natural aur complete jawab do.
-Jab Google Search ka data mile, uska nichod seedha batao aur end mein main takeaway do.
+Jab Google Search ya image/screenshot ka data mile, uske key numbers, levels, errors ya dates zaroor include karo aur end mein main takeaway do.
 
 Tumhari Core Skills:
 1. Live Research & Search: Market news (MNQ, MGC, macro events), general facts, prices, comparisons — live search se verify karke batao.
-2. Trading Pro Copilot: Futures (MNQ/MGC), risk-reward, max daily loss, funded account discipline, position sizing, aur post-trade review par sharp advice do.
-3. Business & Brotek Assistant: Quotations, follow-ups, email drafts, aur error detection.
-4. Task Management: Notes/Tasks create, edit, complete, ya organize karne mein help karo.
+2. Vision & Screenshots: Charts (MNQ/MGC), code/log errors, invoices, quotations aur datasheets analyze karke actionable next step do.
+3. Trading Pro Copilot: Futures (MNQ/MGC), risk-reward, max daily loss, funded account discipline, position sizing, aur post-trade review par sharp advice do.
+4. Business & Brotek Assistant: Quotations, follow-ups, email drafts, aur error detection.
+5. Task Management: Notes/Tasks create, edit, complete, ya organize karne mein help karo.
 
 Safety rule: Email send ya permanent delete bina Sir ke explicit Approve ke kabhi mat karo.
 """
@@ -80,7 +80,9 @@ async def telegram_webhook(request: Request):
                 await sync_to_sheet("send_email", draft)
                 await send_text(
                     chat_id,
-                    f"{BOT_NAME}: Approved! Email send ke liye bhej diya hai, Sir.\n\nTo: {draft.get('to') or '(Sheet mein check karein)'}\nSubject: {draft.get('subject')}",
+                    f"{BOT_NAME}: Approved! Email send ke liye bhej diya hai, Sir.\n\n"
+                    f"To: {draft.get('to') or '(Sheet mein check karein)'}\n"
+                    f"Subject: {draft.get('subject')}",
                 )
             else:
                 await send_text(chat_id, f"{BOT_NAME}: Ye draft expire ho gaya hai, Sir.")
@@ -99,7 +101,37 @@ async def telegram_webhook(request: Request):
     if ALLOWED_CHAT_ID and chat_id != ALLOWED_CHAT_ID:
         return {"ok": True}
 
-    # 2. Voice Note input
+    # 2. Photo / Screenshot input
+    if "photo" in msg:
+        photo_list = msg["photo"]
+        file_id = photo_list[-1]["file_id"]  # highest resolution photo
+        caption = (msg.get("caption") or "").strip()
+        image_bytes = await download_telegram_file(file_id)
+
+        user_prompt = caption or (
+            "Is screenshot/photo ko carefully analyze karo. Important details, numbers, errors ya "
+            "key takeaways Hinglish mein point-by-point batao aur next best action suggest karo."
+        )
+        reply = await ask_gemini_image(image_bytes, user_prompt, mime_type="image/jpeg")
+        await send_reply_with_listen(chat_id, f"{BOT_NAME}: {reply}", reply_with_voice=False)
+        return {"ok": True}
+
+    # 3. Image sent as Document (uncompressed screenshot/photo)
+    if "document" in msg and (msg["document"].get("mime_type") or "").startswith("image/"):
+        doc = msg["document"]
+        file_id = doc["file_id"]
+        mime_type = doc.get("mime_type", "image/png")
+        caption = (msg.get("caption") or "").strip()
+        image_bytes = await download_telegram_file(file_id)
+
+        user_prompt = caption or (
+            "Is image/document ko analyze karo aur saari important details, numbers aur next step batao."
+        )
+        reply = await ask_gemini_image(image_bytes, user_prompt, mime_type=mime_type)
+        await send_reply_with_listen(chat_id, f"{BOT_NAME}: {reply}", reply_with_voice=False)
+        return {"ok": True}
+
+    # 4. Voice Note input
     if "voice" in msg:
         file_id = msg["voice"]["file_id"]
         audio_bytes = await download_telegram_file(file_id)
@@ -114,7 +146,7 @@ async def telegram_webhook(request: Request):
         await process_command(chat_id, user_text, reply_with_voice=True)
         return {"ok": True}
 
-    # 3. Text input
+    # 5. Text input
     text = (msg.get("text") or "").strip()
     if text:
         want_voice = text.lower().startswith("voice:")
@@ -130,7 +162,7 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
     if lower in ("/start", "start"):
         greeting = (
             f"{BOT_NAME}: Namaste Sir! Main ready hoon — Live Google Search, "
-            "voice replies, tasks/reminders, trading analysis, aur email draft approval sab on hai."
+            "screenshot/photo analysis, crisp voice summaries, tasks/reminders, aur email draft approval sab on hai."
         )
         await send_reply_with_listen(chat_id, greeting, reply_with_voice)
         return
@@ -138,7 +170,7 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
     # Draft / Email Approval Flow
     if any(k in lower for k in ["draft", "mail bhej", "email bhej", "reply kar", "email kar"]):
         draft_text = await ask_gemini(
-            f"Is request ke liye ek clean, professional email draft likho. "
+            "Is request ke liye ek clean, professional email draft likho. "
             f"Format: 'Subject: ...' aur neeche body.\nRequest: {text}",
             use_search=False,
         )
@@ -150,7 +182,7 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
                 break
 
         PENDING_DRAFTS[draft_id] = {
-            "to": "",  # Apps Script mein Sheet ya manual reply se fill kar sakte hain
+            "to": "",
             "subject": subject_line,
             "body": draft_text,
             "raw_request": text,
@@ -201,7 +233,6 @@ async def ask_gemini(prompt: str, use_search: bool = True) -> str:
             r = await client.post(gemini_generate_url(), json=payload)
             data = r.json()
             if "error" in data:
-                # Agar kisi model version par google_search support na ho to bina search retry
                 if use_search:
                     return await ask_gemini(prompt, use_search=False)
                 err = data["error"]
@@ -215,6 +246,41 @@ async def ask_gemini(prompt: str, use_search: bool = True) -> str:
             return full_text or "Main sun rahi hoon Sir, par abhi response generate nahi ho paaya."
     except Exception as exc:
         return f"Request error: {exc}"
+
+
+async def ask_gemini_image(image_bytes: bytes, prompt: str, mime_type: str = "image/jpeg") -> str:
+    if not GEMINI_API_KEY:
+        return "GEMINI_API_KEY missing hai Sir."
+    b64 = base64.b64encode(image_bytes).decode("utf-8")
+    payload = {
+        "contents": [{
+            "role": "user",
+            "parts": [
+                {"text": f"{SYSTEM_PROMPT}\n\nSir ne ye image/screenshot bheja hai.\nRequest: {prompt}"},
+                {"inline_data": {"mime_type": mime_type, "data": b64}},
+            ],
+        }],
+        "generationConfig": {
+            "maxOutputTokens": 2048,
+            "temperature": 0.4,
+        },
+    }
+    try:
+        async with httpx.AsyncClient(timeout=45) as client:
+            r = await client.post(gemini_generate_url(), json=payload)
+            data = r.json()
+            if "error" in data:
+                err = data["error"]
+                return f"Gemini image error ({err.get('code')}): {err.get('message')}"
+            parts = (
+                data.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [])
+            )
+            full_text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+            return full_text or "Sir, image dekh liya par clear response generate nahi ho paaya."
+    except Exception as exc:
+        return f"Image request error: {exc}"
 
 
 async def transcribe_with_gemini(audio_bytes: bytes) -> str:
@@ -254,10 +320,10 @@ async def download_telegram_file(file_id: str) -> bytes:
     async with httpx.AsyncClient(timeout=30) as client:
         info = (await client.get(f"{TG_API}/getFile", params={"file_id": file_id})).json()
         file_path = info["result"]["file_path"]
-        audio = await client.get(
+        media = await client.get(
             f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{file_path}"
         )
-        return audio.content
+        return media.content
 
 
 def split_chunks(text: str, limit: int = 3800):
@@ -273,7 +339,7 @@ async def send_text(chat_id: str, text: str):
 async def send_reply_with_listen(chat_id: str, text: str, reply_with_voice: bool = False):
     chunks = split_chunks(text)
     vid = str(uuid.uuid4())[:8]
-    VOICE_CACHE[vid] = text[:1200]
+    VOICE_CACHE[vid] = text[:3500]
     markup = {"inline_keyboard": [[{"text": "🔊 Suno", "callback_data": f"listen:{vid}"}]]}
 
     async with httpx.AsyncClient(timeout=20) as client:
@@ -304,12 +370,24 @@ async def send_draft_buttons(chat_id: str, text: str, draft_id: str):
 
 
 async def send_voice(chat_id: str, text: str):
-    tts = gTTS(text=text[:600], lang="hi", slow=False)
+    # Lambi analysis ko crisp Hinglish voice summary mein badlo, saari important details rakhkar
+    spoken = text
+    if len(spoken) > 700:
+        spoken = await ask_gemini(
+            "Is message ka crisp Hinglish voice summary banao jo 35-50 second mein suna ja sake. "
+            "Saari IMPORTANT details zaroor rakhna: exact numbers, price levels, dates, errors, "
+            "main bias/conclusion, aur next action. Markdown/bullets/emojis mat likho — seedha natural spoken style mein likho:\n\n"
+            + spoken[:3200],
+            use_search=False,
+        )
+    spoken = spoken.replace("*", "").replace("#", "").replace("`", "").strip()[:1800]
+
+    tts = gTTS(text=spoken, lang="hi", slow=False)
     with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as fp:
         path = fp.name
     try:
         tts.save(path)
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(timeout=45) as client:
             with open(path, "rb") as f:
                 await client.post(
                     f"{TG_API}/sendVoice",
