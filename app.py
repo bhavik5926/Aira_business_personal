@@ -36,12 +36,12 @@ Safety rule: Koi bhi email send, trade execution, ya permanent delete bina Sir k
 """
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 async def root():
     return {"status": "ok", "assistant": BOT_NAME}
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
     return {"status": "ok", "assistant": BOT_NAME}
 
