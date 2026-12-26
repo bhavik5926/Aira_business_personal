@@ -1,6 +1,7 @@
 import base64
 import os
 import tempfile
+import uuid
 import httpx
 from fastapi import FastAPI, Request
 from gtts import gTTS
@@ -16,20 +17,22 @@ APPS_SCRIPT_WEBHOOK = os.getenv("APPS_SCRIPT_WEBHOOK", "").strip()
 
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
-# In-memory pending drafts (production mein Google Sheet Pending_Approvals tab mein save karein)
+# In-memory stores (production mein Apps Script sheet backup bhi rakha hai)
 PENDING_DRAFTS = {}
+VOICE_CACHE = {}
 
 SYSTEM_PROMPT = f"""
 Tum {BOT_NAME} ho — Sir ki smart, warm, aesthetic personal AI assistant.
-Hamesha "Sir" bolkar baat karo. Hinglish mein concise, clear aur natural jawab do (2-5 lines).
+Hamesha "Sir" bolkar baat karo. Hinglish mein clear, natural aur complete jawab do.
+Jab Google Search ka data mile, uska nichod seedha batao aur end mein main takeaway do.
 
 Tumhari Core Skills:
-1. Trading Pro Copilot: Futures (MNQ/MGC), risk-reward, max daily loss, funded account discipline, position sizing, aur post-trade review par sharp, pro-level practical advice do.
-2. Business & Brotek Assistant: Quotations, follow-ups, reminders, aur error detection mein help karo.
-3. Notes & Tasks: Business aur Personal sub-categories mein organize karo.
-4. Personal Check-in: Routine baat-chit, mood/energy check, aur next best 1 action suggest karo.
+1. Live Research & Search: Market news (MNQ, MGC, macro events), general facts, prices, comparisons — live search se verify karke batao.
+2. Trading Pro Copilot: Futures (MNQ/MGC), risk-reward, max daily loss, funded account discipline, position sizing, aur post-trade review par sharp advice do.
+3. Business & Brotek Assistant: Quotations, follow-ups, email drafts, aur error detection.
+4. Task Management: Notes/Tasks create, edit, complete, ya organize karne mein help karo.
 
-Safety rule: Koi bhi email send, trade execution, ya permanent delete bina Sir ke explicit Approve ke kabhi mat maano.
+Safety rule: Email send ya permanent delete bina Sir ke explicit Approve ke kabhi mat karo.
 """
 
 
@@ -54,7 +57,7 @@ async def health():
 async def telegram_webhook(request: Request):
     update = await request.json()
 
-    # 1. Handle Inline Approval Buttons
+    # 1. Handle Inline Buttons (Listen / Approve / Cancel)
     if "callback_query" in update:
         cb = update["callback_query"]
         chat_id = str(cb["message"]["chat"]["id"])
@@ -62,24 +65,30 @@ async def telegram_webhook(request: Request):
         if ALLOWED_CHAT_ID and chat_id != ALLOWED_CHAT_ID:
             return {"ok": True}
 
-        if data.startswith("approve:"):
+        if data.startswith("listen:"):
+            vid = data.split(":", 1)[1]
+            cached_text = VOICE_CACHE.get(vid, "")
+            if cached_text:
+                await send_voice(chat_id, cached_text)
+            else:
+                await send_text(chat_id, f"{BOT_NAME}: Sir, ye audio cache expire ho gaya hai.")
+
+        elif data.startswith("approve:"):
             draft_id = data.split(":", 1)[1]
             draft = PENDING_DRAFTS.pop(draft_id, None)
             if draft:
-                await sync_to_sheet("approve_draft", draft)
+                await sync_to_sheet("send_email", draft)
                 await send_text(
                     chat_id,
-                    f"{BOT_NAME}: Approved! Draft queue/send trigger kar diya hai, Sir:\n\n{draft}",
+                    f"{BOT_NAME}: Approved! Email send ke liye bhej diya hai, Sir.\n\nTo: {draft.get('to') or '(Sheet mein check karein)'}\nSubject: {draft.get('subject')}",
                 )
             else:
                 await send_text(chat_id, f"{BOT_NAME}: Ye draft expire ho gaya hai, Sir.")
+
         elif data.startswith("cancel:"):
             draft_id = data.split(":", 1)[1]
             PENDING_DRAFTS.pop(draft_id, None)
-            await send_text(
-                chat_id,
-                f"{BOT_NAME}: Cancel kar diya hai, Sir. Kuch aur change karna ho to batayein.",
-            )
+            await send_text(chat_id, f"{BOT_NAME}: Cancel kar diya hai, Sir.")
         return {"ok": True}
 
     msg = update.get("message")
@@ -90,7 +99,7 @@ async def telegram_webhook(request: Request):
     if ALLOWED_CHAT_ID and chat_id != ALLOWED_CHAT_ID:
         return {"ok": True}
 
-    # 2. Voice Note input (Telegram .ogg -> Gemini Audio / STT)
+    # 2. Voice Note input
     if "voice" in msg:
         file_id = msg["voice"]["file_id"]
         audio_bytes = await download_telegram_file(file_id)
@@ -120,68 +129,90 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
 
     if lower in ("/start", "start"):
         greeting = (
-            f"{BOT_NAME}: Namaste Sir! Main ready hoon. "
-            "Business/Personal notes, trading check, daily brief, ya voice notes ke liye boliyega."
+            f"{BOT_NAME}: Namaste Sir! Main ready hoon — Live Google Search, "
+            "voice replies, tasks/reminders, trading analysis, aur email draft approval sab on hai."
         )
-        await send_text(chat_id, greeting)
-        if reply_with_voice:
-            await send_voice(chat_id, greeting)
+        await send_reply_with_listen(chat_id, greeting, reply_with_voice)
         return
 
     # Draft / Email Approval Flow
-    if any(k in lower for k in ["draft", "mail bhej", "reply kar", "email kar"]):
+    if any(k in lower for k in ["draft", "mail bhej", "email bhej", "reply kar", "email kar"]):
         draft_text = await ask_gemini(
-            f"Is request ke liye ek clean, professional email/message draft likho:\n{text}"
+            f"Is request ke liye ek clean, professional email draft likho. "
+            f"Format: 'Subject: ...' aur neeche body.\nRequest: {text}",
+            use_search=False,
         )
-        draft_id = str(abs(hash(f"{chat_id}:{text}")) % 100000)
-        PENDING_DRAFTS[draft_id] = draft_text
+        draft_id = str(uuid.uuid4())[:8]
+        subject_line = "Follow-up from Brotek Industries"
+        for line in draft_text.splitlines():
+            if line.lower().startswith("subject:"):
+                subject_line = line.split(":", 1)[1].strip()
+                break
 
-        await send_with_buttons(
+        PENDING_DRAFTS[draft_id] = {
+            "to": "",  # Apps Script mein Sheet ya manual reply se fill kar sakte hain
+            "subject": subject_line,
+            "body": draft_text,
+            "raw_request": text,
+        }
+
+        await send_draft_buttons(
             chat_id,
-            f"{BOT_NAME}: Maine ye draft ready kiya hai Sir. Bhejne se pehle confirm karein:\n\n{draft_text}",
+            f"{BOT_NAME}: Maine ye draft ready kiya hai Sir. Approve karte hi send ho jayega:\n\n{draft_text}",
             draft_id,
         )
         if reply_with_voice:
             await send_voice(
                 chat_id,
-                "Sir, maine draft ready karke bhej diya hai. Please Approve ya Cancel button press karein.",
+                "Sir, maine draft ready kar diya hai. Check karke Approve ya Cancel press karein.",
             )
         return
 
-    # Save Business / Personal Note to Apps Script (optional sync)
-    if lower.startswith(("business:", "personal:", "b:", "p:", "reminder:")):
-        await sync_to_sheet("note", text)
+    # Task / Reminder / Note Sync (Create, Edit, Done)
+    if any(
+        lower.startswith(p)
+        for p in ("business:", "personal:", "b:", "p:", "task:", "reminder:", "edit:", "done:")
+    ):
+        await sync_to_sheet("task_or_note", {"text": text})
 
-    # General AI / Trading Pro / Check-in reply
-    reply = await ask_gemini(text)
-    await send_text(chat_id, f"{BOT_NAME}: {reply}")
-    if reply_with_voice:
-        await send_voice(chat_id, reply)
+    # Live Google Search enabled for general queries, news, market bias, facts
+    reply = await ask_gemini(text, use_search=True)
+    await send_reply_with_listen(chat_id, f"{BOT_NAME}: {reply}", reply_with_voice)
 
 
-async def ask_gemini(prompt: str) -> str:
+async def ask_gemini(prompt: str, use_search: bool = True) -> str:
     if not GEMINI_API_KEY:
         return "GEMINI_API_KEY missing hai Sir."
     payload = {
         "contents": [{
             "role": "user",
             "parts": [{"text": f"{SYSTEM_PROMPT}\n\nSir: {prompt}"}],
-        }]
+        }],
+        "generationConfig": {
+            "maxOutputTokens": 2048,
+            "temperature": 0.6,
+        },
     }
+    if use_search:
+        payload["tools"] = [{"google_search": {}}]
+
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(timeout=45) as client:
             r = await client.post(gemini_generate_url(), json=payload)
             data = r.json()
             if "error" in data:
+                # Agar kisi model version par google_search support na ho to bina search retry
+                if use_search:
+                    return await ask_gemini(prompt, use_search=False)
                 err = data["error"]
                 return f"Gemini error ({err.get('code')}): {err.get('message')}"
-            return (
+            parts = (
                 data.get("candidates", [{}])[0]
                 .get("content", {})
-                .get("parts", [{}])[0]
-                .get("text", "Main sun rahi hoon Sir, par abhi response generate nahi ho paaya.")
-                .strip()
+                .get("parts", [])
             )
+            full_text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+            return full_text or "Main sun rahi hoon Sir, par abhi response generate nahi ho paaya."
     except Exception as exc:
         return f"Request error: {exc}"
 
@@ -229,27 +260,51 @@ async def download_telegram_file(file_id: str) -> bytes:
         return audio.content
 
 
+def split_chunks(text: str, limit: int = 3800):
+    return [text[i : i + limit] for i in range(0, len(text), limit)] or [text]
+
+
 async def send_text(chat_id: str, text: str):
     async with httpx.AsyncClient(timeout=20) as client:
-        await client.post(f"{TG_API}/sendMessage", json={"chat_id": chat_id, "text": text})
+        for chunk in split_chunks(text):
+            await client.post(f"{TG_API}/sendMessage", json={"chat_id": chat_id, "text": chunk})
 
 
-async def send_with_buttons(chat_id: str, text: str, draft_id: str):
+async def send_reply_with_listen(chat_id: str, text: str, reply_with_voice: bool = False):
+    chunks = split_chunks(text)
+    vid = str(uuid.uuid4())[:8]
+    VOICE_CACHE[vid] = text[:1200]
+    markup = {"inline_keyboard": [[{"text": "🔊 Suno", "callback_data": f"listen:{vid}"}]]}
+
+    async with httpx.AsyncClient(timeout=20) as client:
+        for i, chunk in enumerate(chunks):
+            payload = {"chat_id": chat_id, "text": chunk}
+            if i == len(chunks) - 1:
+                payload["reply_markup"] = markup
+            await client.post(f"{TG_API}/sendMessage", json=payload)
+
+    if reply_with_voice:
+        await send_voice(chat_id, text)
+
+
+async def send_draft_buttons(chat_id: str, text: str, draft_id: str):
     markup = {
         "inline_keyboard": [[
-            {"text": "Approve & Send", "callback_data": f"approve:{draft_id}"},
-            {"text": "Cancel", "callback_data": f"cancel:{draft_id}"},
+            {"text": "✅ Approve & Send", "callback_data": f"approve:{draft_id}"},
+            {"text": "❌ Cancel", "callback_data": f"cancel:{draft_id}"},
         ]]
     }
+    chunks = split_chunks(text)
     async with httpx.AsyncClient(timeout=20) as client:
-        await client.post(
-            f"{TG_API}/sendMessage",
-            json={"chat_id": chat_id, "text": text, "reply_markup": markup},
-        )
+        for i, chunk in enumerate(chunks):
+            payload = {"chat_id": chat_id, "text": chunk}
+            if i == len(chunks) - 1:
+                payload["reply_markup"] = markup
+            await client.post(f"{TG_API}/sendMessage", json=payload)
 
 
 async def send_voice(chat_id: str, text: str):
-    tts = gTTS(text=text[:400], lang="hi", slow=False)
+    tts = gTTS(text=text[:600], lang="hi", slow=False)
     with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as fp:
         path = fp.name
     try:
@@ -266,14 +321,11 @@ async def send_voice(chat_id: str, text: str):
             os.remove(path)
 
 
-async def sync_to_sheet(action: str, payload_text: str):
+async def sync_to_sheet(action: str, payload: dict):
     if not APPS_SCRIPT_WEBHOOK:
         return
     try:
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
-            await client.post(
-                APPS_SCRIPT_WEBHOOK,
-                json={"action": action, "text": payload_text},
-            )
+        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
+            await client.post(APPS_SCRIPT_WEBHOOK, json={"action": action, "data": payload})
     except Exception:
         pass
