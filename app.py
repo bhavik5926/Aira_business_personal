@@ -2,6 +2,7 @@ import base64
 import os
 import re
 import tempfile
+import urllib.parse
 import uuid
 import edge_tts
 import httpx
@@ -17,14 +18,15 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 APPS_SCRIPT_WEBHOOK = os.getenv("APPS_SCRIPT_WEBHOOK", "").strip()
 
-# Female voice defaults (+30% crisp speed)
+# Female voice defaults (Render Env se AIRA_VOICE_RATE=+20% set kar sakte hain)
 AIRA_VOICE = os.getenv("AIRA_VOICE", "hi-IN-SwaraNeural").strip()
-AIRA_VOICE_RATE = os.getenv("AIRA_VOICE_RATE", "+30%").strip()
+AIRA_VOICE_RATE = os.getenv("AIRA_VOICE_RATE", "+20%").strip()
 AIRA_VOICE_PITCH = os.getenv("AIRA_VOICE_PITCH", "+2Hz").strip()
 
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 PENDING_DRAFTS = {}
+LAST_DRAFT_BY_CHAT = {}
 VOICE_CACHE = {}
 
 SYSTEM_PROMPT = f"""
@@ -36,10 +38,10 @@ Tumhari Core Skills:
 1. Live Research & Search: Market news (MNQ, MGC, macro events), general facts, prices, comparisons — live search se verify karke batao.
 2. Vision & Screenshots: Charts (MNQ/MGC), code/log errors, invoices, quotations aur datasheets analyze karke actionable next step do.
 3. Trading Pro Copilot: Futures (MNQ/MGC), risk-reward, max daily loss, funded account discipline, position sizing, aur post-trade review par sharp advice do.
-4. Business & Brotek Assistant: Quotations, follow-ups, email drafts, aur error detection.
+4. Business & Brotek Assistant: Quotations, follow-ups, email drafts, WhatsApp drafts, aur error detection.
 5. Task Management: Notes/Tasks create, edit, complete, ya organize karne mein help karo.
 
-Safety rule: Email send ya permanent delete bina Sir ke explicit Approve ke kabhi mat karo.
+Safety rule: Email send ya external message bina Sir ke explicit Approve ke kabhi mat karo.
 """
 
 
@@ -48,6 +50,36 @@ def gemini_generate_url() -> str:
         "https://generativelanguage.googleapis.com/v1beta/models/"
         f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
     )
+
+
+def extract_phone(text: str) -> str:
+    matches = re.findall(r"(?:\+?\d[\d\s-]{8,14}\d)", text or "")
+    for raw in matches:
+        digits = re.sub(r"\D", "", raw)
+        if 10 <= len(digits) <= 15:
+            if len(digits) == 10:
+                return f"91{digits}"
+            return digits
+    return ""
+
+
+def build_whatsapp_link(text: str, phone: str = "") -> str:
+    clean = (text or "").strip()[:1400]
+    encoded = urllib.parse.quote(clean)
+    digits = re.sub(r"\D", "", phone or "")
+    if digits:
+        return f"https://wa.me/{digits}?text={encoded}"
+    return f"https://wa.me/?text={encoded}"
+
+
+def strip_draft_wrapper(draft_text: str) -> str:
+    lines = []
+    for line in (draft_text or "").splitlines():
+        low = line.strip().lower()
+        if low.startswith("subject:") or low in ("***", "---"):
+            continue
+        lines.append(line)
+    return "\n".join(lines).strip()
 
 
 @app.api_route("/", methods=["GET", "HEAD"])
@@ -96,19 +128,34 @@ async def telegram_webhook(request: Request):
             draft_id = data.split(":", 1)[1]
             draft = PENDING_DRAFTS.pop(draft_id, None)
             if draft:
-                await sync_to_sheet("send_email", draft)
-                await send_text(
-                    chat_id,
-                    f"{BOT_NAME}: Approved! Email send ke liye bhej diya hai, Sir.\n\n"
-                    f"To: {draft.get('to') or '(Sheet mein check karein)'}\n"
-                    f"Subject: {draft.get('subject')}",
-                )
+                channel = draft.get("channel", "email")
+                if channel == "whatsapp":
+                    wa_url = build_whatsapp_link(
+                        strip_draft_wrapper(draft.get("body", "")),
+                        draft.get("phone", ""),
+                    )
+                    await sync_to_sheet("whatsapp_draft_approved", draft)
+                    await send_whatsapp_ready(
+                        chat_id,
+                        f"{BOT_NAME}: Approved Sir! Neeche button se WhatsApp open karke bhej dein.",
+                        wa_url,
+                    )
+                else:
+                    await sync_to_sheet("send_email", draft)
+                    await send_text(
+                        chat_id,
+                        f"{BOT_NAME}: Approved! Email send ke liye bhej diya hai, Sir.\n\n"
+                        f"To: {draft.get('to') or '(Sheet mein check karein)'}\n"
+                        f"Subject: {draft.get('subject')}",
+                    )
             else:
                 await send_text(chat_id, f"{BOT_NAME}: Ye draft expire ho gaya hai, Sir.")
 
         elif data.startswith("cancel:"):
             draft_id = data.split(":", 1)[1]
             PENDING_DRAFTS.pop(draft_id, None)
+            if LAST_DRAFT_BY_CHAT.get(chat_id) == draft_id:
+                LAST_DRAFT_BY_CHAT.pop(chat_id, None)
             await send_text(chat_id, f"{BOT_NAME}: Cancel kar diya hai, Sir.")
         return {"ok": True}
 
@@ -181,41 +228,97 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
     if lower in ("/start", "start"):
         greeting = (
             f"{BOT_NAME}: Namaste Sir! Main ready hoon — Live Google Search, "
-            "screenshot/photo analysis, crisp female voice summaries, tasks/reminders, aur email draft approval sab on hai."
+            "screenshot/photo analysis, crisp female voice summaries, tasks/reminders, "
+            "aur Email + WhatsApp draft approval sab on hai."
         )
         await send_reply_with_listen(chat_id, greeting, reply_with_voice)
         return
 
-    # Draft / Email Approval Flow
-    if any(k in lower for k in ["draft", "mail bhej", "email bhej", "reply kar", "email kar"]):
-        draft_text = await ask_gemini(
-            "Is request ke liye ek clean, professional email draft likho. "
-            f"Format: 'Subject: ...' aur neeche body.\nRequest: {text}",
+    # Edit existing pending draft if user asks to modify/change/subject/add
+    active_draft_id = LAST_DRAFT_BY_CHAT.get(chat_id)
+    if active_draft_id and active_draft_id in PENDING_DRAFTS and any(
+        k in lower for k in ["subject", "edit", "badlo", "change", "jodo", "add", "naam", "last me", "neeche"]
+    ):
+        prev = PENDING_DRAFTS[active_draft_id]
+        updated_body = await ask_gemini(
+            "Is draft ko Sir ke instruction ke mutabik update karo. Clean format rakho.\n\n"
+            f"Purana Draft:\n{prev['body']}\n\nInstruction: {text}",
             use_search=False,
         )
-        draft_id = str(uuid.uuid4())[:8]
-        subject_line = "Follow-up from Brotek Industries"
-        for line in draft_text.splitlines():
+        phone = extract_phone(text) or prev.get("phone", "")
+        subject_line = prev.get("subject", "Follow-up")
+        for line in updated_body.splitlines():
             if line.lower().startswith("subject:"):
                 subject_line = line.split(":", 1)[1].strip()
                 break
 
+        prev["body"] = updated_body
+        prev["subject"] = subject_line
+        prev["phone"] = phone
+        if any(k in lower for k in ["whatsapp", "wa ", "wp "]):
+            prev["channel"] = "whatsapp"
+
+        wa_url = build_whatsapp_link(strip_draft_wrapper(updated_body), phone)
+        await send_draft_buttons(
+            chat_id,
+            f"{BOT_NAME}: Draft update kar diya hai Sir:\n\n{updated_body}",
+            active_draft_id,
+            wa_url=wa_url,
+        )
+        if reply_with_voice:
+            await send_voice(chat_id, "Sir, draft update ho gaya hai. Buttons se approve ya WhatsApp open kar lein.")
+        return
+
+    # Draft / Email / WhatsApp Approval Flow
+    is_whatsapp = any(k in lower for k in ["whatsapp", "wa ", "wp ", "msg bhej", "message bhej"])
+    is_email = any(k in lower for k in ["draft", "mail bhej", "email bhej", "reply kar", "email kar"])
+
+    if is_whatsapp or is_email:
+        channel = "whatsapp" if is_whatsapp else "email"
+        phone = extract_phone(text)
+        if channel == "whatsapp":
+            draft_text = await ask_gemini(
+                "Is request ke liye ek clean, natural WhatsApp message draft likho "
+                "(bina extra markdown stars ke, seedha bhejne layak).\n"
+                f"Request: {text}",
+                use_search=False,
+            )
+            subject_line = "WhatsApp Message"
+        else:
+            draft_text = await ask_gemini(
+                "Is request ke liye ek clean, professional email draft likho. "
+                "Format: 'Subject: ...' aur neeche body.\n"
+                f"Request: {text}",
+                use_search=False,
+            )
+            subject_line = "Follow-up from Brotek Industries"
+            for line in draft_text.splitlines():
+                if line.lower().startswith("subject:"):
+                    subject_line = line.split(":", 1)[1].strip()
+                    break
+
+        draft_id = str(uuid.uuid4())[:8]
         PENDING_DRAFTS[draft_id] = {
+            "channel": channel,
             "to": "",
+            "phone": phone,
             "subject": subject_line,
             "body": draft_text,
             "raw_request": text,
         }
+        LAST_DRAFT_BY_CHAT[chat_id] = draft_id
 
+        wa_url = build_whatsapp_link(strip_draft_wrapper(draft_text), phone)
         await send_draft_buttons(
             chat_id,
-            f"{BOT_NAME}: Maine ye draft ready kiya hai Sir. Approve karte hi send ho jayega:\n\n{draft_text}",
+            f"{BOT_NAME}: Maine ye {channel.upper()} draft ready kiya hai Sir:\n\n{draft_text}",
             draft_id,
+            wa_url=wa_url,
         )
         if reply_with_voice:
             await send_voice(
                 chat_id,
-                "Sir, maine draft ready kar diya hai. Check karke Approve ya Cancel press karein.",
+                "Sir, draft ready hai. Approve ya WhatsApp button se aage badh sakte hain.",
             )
         return
 
@@ -361,6 +464,15 @@ async def send_text(chat_id: str, text: str):
             await client.post(f"{TG_API}/sendMessage", json={"chat_id": chat_id, "text": chunk})
 
 
+async def send_whatsapp_ready(chat_id: str, text: str, wa_url: str):
+    markup = {"inline_keyboard": [[{"text": "📲 Open WhatsApp", "url": wa_url}]]}
+    async with httpx.AsyncClient(timeout=20) as client:
+        await client.post(
+            f"{TG_API}/sendMessage",
+            json={"chat_id": chat_id, "text": text, "reply_markup": markup},
+        )
+
+
 async def send_reply_with_listen(chat_id: str, text: str, reply_with_voice: bool = False):
     chunks = split_chunks(text)
     vid = str(uuid.uuid4())[:8]
@@ -378,13 +490,16 @@ async def send_reply_with_listen(chat_id: str, text: str, reply_with_voice: bool
         await send_voice(chat_id, text)
 
 
-async def send_draft_buttons(chat_id: str, text: str, draft_id: str):
-    markup = {
-        "inline_keyboard": [[
-            {"text": "✅ Approve & Send", "callback_data": f"approve:{draft_id}"},
-            {"text": "❌ Cancel", "callback_data": f"cancel:{draft_id}"},
-        ]]
-    }
+async def send_draft_buttons(chat_id: str, text: str, draft_id: str, wa_url: str = ""):
+    row1 = [
+        {"text": "✅ Approve & Send", "callback_data": f"approve:{draft_id}"},
+        {"text": "❌ Cancel", "callback_data": f"cancel:{draft_id}"},
+    ]
+    keyboard = [row1]
+    if wa_url:
+        keyboard.append([{"text": "📲 Open WhatsApp", "url": wa_url}])
+
+    markup = {"inline_keyboard": keyboard}
     chunks = split_chunks(text)
     async with httpx.AsyncClient(timeout=20) as client:
         for i, chunk in enumerate(chunks):
