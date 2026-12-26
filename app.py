@@ -1,7 +1,9 @@
 import base64
 import os
+import re
 import tempfile
 import uuid
+import edge_tts
 import httpx
 from fastapi import FastAPI, Request
 from gtts import gTTS
@@ -14,6 +16,11 @@ ALLOWED_CHAT_ID = str(os.getenv("ALLOWED_CHAT_ID", "")).strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 APPS_SCRIPT_WEBHOOK = os.getenv("APPS_SCRIPT_WEBHOOK", "").strip()
+
+# Female voice defaults (+30% crisp speed)
+AIRA_VOICE = os.getenv("AIRA_VOICE", "hi-IN-SwaraNeural").strip()
+AIRA_VOICE_RATE = os.getenv("AIRA_VOICE_RATE", "+30%").strip()
+AIRA_VOICE_PITCH = os.getenv("AIRA_VOICE_PITCH", "+2Hz").strip()
 
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
@@ -45,12 +52,24 @@ def gemini_generate_url() -> str:
 
 @app.api_route("/", methods=["GET", "HEAD"])
 async def root():
-    return {"status": "ok", "assistant": BOT_NAME, "model": GEMINI_MODEL}
+    return {
+        "status": "ok",
+        "assistant": BOT_NAME,
+        "model": GEMINI_MODEL,
+        "voice": AIRA_VOICE,
+        "rate": AIRA_VOICE_RATE,
+    }
 
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
-    return {"status": "ok", "assistant": BOT_NAME, "model": GEMINI_MODEL}
+    return {
+        "status": "ok",
+        "assistant": BOT_NAME,
+        "model": GEMINI_MODEL,
+        "voice": AIRA_VOICE,
+        "rate": AIRA_VOICE_RATE,
+    }
 
 
 @app.post("/webhook")
@@ -104,7 +123,7 @@ async def telegram_webhook(request: Request):
     # 2. Photo / Screenshot input
     if "photo" in msg:
         photo_list = msg["photo"]
-        file_id = photo_list[-1]["file_id"]  # highest resolution photo
+        file_id = photo_list[-1]["file_id"]
         caption = (msg.get("caption") or "").strip()
         image_bytes = await download_telegram_file(file_id)
 
@@ -116,7 +135,7 @@ async def telegram_webhook(request: Request):
         await send_reply_with_listen(chat_id, f"{BOT_NAME}: {reply}", reply_with_voice=False)
         return {"ok": True}
 
-    # 3. Image sent as Document (uncompressed screenshot/photo)
+    # 3. Image sent as Document
     if "document" in msg and (msg["document"].get("mime_type") or "").startswith("image/"):
         doc = msg["document"]
         file_id = doc["file_id"]
@@ -162,7 +181,7 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
     if lower in ("/start", "start"):
         greeting = (
             f"{BOT_NAME}: Namaste Sir! Main ready hoon — Live Google Search, "
-            "screenshot/photo analysis, crisp voice summaries, tasks/reminders, aur email draft approval sab on hai."
+            "screenshot/photo analysis, crisp female voice summaries, tasks/reminders, aur email draft approval sab on hai."
         )
         await send_reply_with_listen(chat_id, greeting, reply_with_voice)
         return
@@ -200,14 +219,13 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
             )
         return
 
-    # Task / Reminder / Note Sync (Create, Edit, Done)
+    # Task / Reminder / Note Sync
     if any(
         lower.startswith(p)
         for p in ("business:", "personal:", "b:", "p:", "task:", "reminder:", "edit:", "done:")
     ):
         await sync_to_sheet("task_or_note", {"text": text})
 
-    # Live Google Search enabled for general queries, news, market bias, facts
     reply = await ask_gemini(text, use_search=True)
     await send_reply_with_listen(chat_id, f"{BOT_NAME}: {reply}", reply_with_voice)
 
@@ -330,6 +348,13 @@ def split_chunks(text: str, limit: int = 3800):
     return [text[i : i + limit] for i in range(0, len(text), limit)] or [text]
 
 
+def clean_for_speech(text: str) -> str:
+    cleaned = re.sub(r"[*_`#>-]+", " ", text)
+    cleaned = re.sub(r"\[[^\]]+\]\([^\)]+\)", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:1800]
+
+
 async def send_text(chat_id: str, text: str):
     async with httpx.AsyncClient(timeout=20) as client:
         for chunk in split_chunks(text):
@@ -370,23 +395,33 @@ async def send_draft_buttons(chat_id: str, text: str, draft_id: str):
 
 
 async def send_voice(chat_id: str, text: str):
-    # Lambi analysis ko crisp Hinglish voice summary mein badlo, saari important details rakhkar
     spoken = text
     if len(spoken) > 700:
         spoken = await ask_gemini(
-            "Is message ka crisp Hinglish voice summary banao jo 35-50 second mein suna ja sake. "
+            "Is message ka crisp Hinglish voice summary banao jo 30-45 second mein suna ja sake. "
             "Saari IMPORTANT details zaroor rakhna: exact numbers, price levels, dates, errors, "
-            "main bias/conclusion, aur next action. Markdown/bullets/emojis mat likho — seedha natural spoken style mein likho:\n\n"
+            "main bias/conclusion, aur next action. Markdown, bullets, emojis mat likho — seedha natural spoken style mein likho:\n\n"
             + spoken[:3200],
             use_search=False,
         )
-    spoken = spoken.replace("*", "").replace("#", "").replace("`", "").strip()[:1800]
+    spoken = clean_for_speech(spoken)
 
-    tts = gTTS(text=spoken, lang="hi", slow=False)
     with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as fp:
         path = fp.name
+
     try:
-        tts.save(path)
+        try:
+            communicate = edge_tts.Communicate(
+                text=spoken,
+                voice=AIRA_VOICE,
+                rate=AIRA_VOICE_RATE,
+                pitch=AIRA_VOICE_PITCH,
+            )
+            await communicate.save(path)
+        except Exception:
+            tts = gTTS(text=spoken, lang="hi", slow=False)
+            tts.save(path)
+
         async with httpx.AsyncClient(timeout=45) as client:
             with open(path, "rb") as f:
                 await client.post(
