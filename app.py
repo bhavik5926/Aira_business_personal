@@ -2,6 +2,7 @@ import base64
 import os
 import re
 import tempfile
+import time
 import urllib.parse
 import uuid
 import edge_tts
@@ -23,23 +24,36 @@ AIRA_VOICE = os.getenv("AIRA_VOICE", "hi-IN-SwaraNeural").strip()
 AIRA_VOICE_RATE = os.getenv("AIRA_VOICE_RATE", "+20%").strip()
 AIRA_VOICE_PITCH = os.getenv("AIRA_VOICE_PITCH", "+2Hz").strip()
 
+MEMORY_TTL_SECONDS = 24 * 60 * 60  # 1 din (24 hours)
+MAX_MEMORY_TURNS = 10
+
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 PENDING_DRAFTS = {}
 LAST_DRAFT_BY_CHAT = {}
 VOICE_CACHE = {}
+CHAT_MEMORY = {}  # chat_id -> list of {"role": "user"|"model", "text": str, "ts": float}
+
+QUICK_MENU_MARKUP = {
+    "keyboard": [
+        [{"text": "📊 Morning Brief"}, {"text": "📝 Pending Tasks"}],
+        [{"text": "💰 Today Expense"}, {"text": "📈 Trading Log"}],
+    ],
+    "resize_keyboard": True,
+}
 
 SYSTEM_PROMPT = f"""
 Tum {BOT_NAME} ho — Sir ki smart, warm, aesthetic personal AI assistant.
 Hamesha "Sir" bolkar baat karo. Hinglish mein clear, natural aur complete jawab do.
-Jab Google Search ya image/screenshot ka data mile, uske key numbers, levels, errors ya dates zaroor include karo aur end mein main takeaway do.
+Pichhle 24 hours ke context ko dhyan mein rakho agar Sir follow-up ya edit poochein.
+Jab Google Search, image, ya PDF ka data mile, uske key numbers, levels, errors, specs ya dates zaroor include karo aur end mein main takeaway do.
 
 Tumhari Core Skills:
 1. Live Research & Search: Market news (MNQ, MGC, macro events), general facts, prices, comparisons — live search se verify karke batao.
-2. Vision & Screenshots: Charts (MNQ/MGC), code/log errors, invoices, quotations aur datasheets analyze karke actionable next step do.
-3. Trading Pro Copilot: Futures (MNQ/MGC), risk-reward, max daily loss, funded account discipline, position sizing, aur post-trade review par sharp advice do.
+2. Vision & PDF Analysis: Charts (MNQ/MGC), code/log errors, invoices, quotations, PDF datasheets analyze karke actionable next step do.
+3. Trading Pro Copilot: Futures (MNQ/MGC), risk-reward, max daily loss, funded account discipline, position sizing, aur post-trade review.
 4. Business & Brotek Assistant: Quotations, follow-ups, email drafts, WhatsApp drafts, aur error detection.
-5. Task Management: Notes/Tasks create, edit, complete, ya organize karne mein help karo.
+5. Task, Expense & Memory Management: Notes/Tasks create, edit, complete, expense tracking, aur reminders.
 
 Safety rule: Email send ya external message bina Sir ke explicit Approve ke kabhi mat karo.
 """
@@ -52,24 +66,55 @@ def gemini_generate_url() -> str:
     )
 
 
+def get_recent_memory(chat_id: str) -> list:
+    now = time.time()
+    items = [
+        m for m in CHAT_MEMORY.get(chat_id, [])
+        if (now - m.get("ts", 0)) <= MEMORY_TTL_SECONDS
+    ]
+    CHAT_MEMORY[chat_id] = items[-MAX_MEMORY_TURNS:]
+    return CHAT_MEMORY[chat_id]
+
+
+def append_memory(chat_id: str, role: str, text: str):
+    clean = (text or "").strip()
+    if not clean:
+        return
+    items = get_recent_memory(chat_id)
+    items.append({"role": role, "text": clean[:1200], "ts": time.time()})
+    CHAT_MEMORY[chat_id] = items[-MAX_MEMORY_TURNS:]
+
+
+def format_memory_block(chat_id: str) -> str:
+    items = get_recent_memory(chat_id)
+    if not items:
+        return ""
+    lines = []
+    for m in items[-8:]:
+        who = "Sir" if m["role"] == "user" else BOT_NAME
+        lines.append(f"{who}: {m['text']}")
+    return "Recent 24h Context:\n" + "\n".join(lines) + "\n\n"
+
+
 def extract_phone(text: str) -> str:
     matches = re.findall(r"(?:\+?\d[\d\s-]{8,14}\d)", text or "")
     for raw in matches:
         digits = re.sub(r"\D", "", raw)
         if 10 <= len(digits) <= 15:
-            if len(digits) == 10:
-                return f"91{digits}"
-            return digits
+            return f"91{digits}" if len(digits) == 10 else digits
     return ""
+
+
+def extract_amount(text: str) -> float:
+    m = re.search(r"(?:rs\.?|inr|₹)?\s*(\d+(?:\.\d{1,2})?)", (text or "").replace(",", ""), re.I)
+    return float(m.group(1)) if m else 0.0
 
 
 def build_whatsapp_link(text: str, phone: str = "") -> str:
     clean = (text or "").strip()[:1400]
     encoded = urllib.parse.quote(clean)
     digits = re.sub(r"\D", "", phone or "")
-    if digits:
-        return f"https://wa.me/{digits}?text={encoded}"
-    return f"https://wa.me/?text={encoded}"
+    return f"https://wa.me/{digits}?text={encoded}" if digits else f"https://wa.me/?text={encoded}"
 
 
 def strip_draft_wrapper(draft_text: str) -> str:
@@ -90,6 +135,7 @@ async def root():
         "model": GEMINI_MODEL,
         "voice": AIRA_VOICE,
         "rate": AIRA_VOICE_RATE,
+        "memory_ttl_hours": 24,
     }
 
 
@@ -101,6 +147,7 @@ async def health():
         "model": GEMINI_MODEL,
         "voice": AIRA_VOICE,
         "rate": AIRA_VOICE_RATE,
+        "memory_ttl_hours": 24,
     }
 
 
@@ -108,7 +155,7 @@ async def health():
 async def telegram_webhook(request: Request):
     update = await request.json()
 
-    # 1. Handle Inline Buttons (Listen / Approve / Cancel)
+    # 1. Inline Callback Buttons
     if "callback_query" in update:
         cb = update["callback_query"]
         chat_id = str(cb["message"]["chat"]["id"])
@@ -169,33 +216,39 @@ async def telegram_webhook(request: Request):
 
     # 2. Photo / Screenshot input
     if "photo" in msg:
-        photo_list = msg["photo"]
-        file_id = photo_list[-1]["file_id"]
+        file_id = msg["photo"][-1]["file_id"]
         caption = (msg.get("caption") or "").strip()
-        image_bytes = await download_telegram_file(file_id)
-
+        media_bytes = await download_telegram_file(file_id)
         user_prompt = caption or (
             "Is screenshot/photo ko carefully analyze karo. Important details, numbers, errors ya "
             "key takeaways Hinglish mein point-by-point batao aur next best action suggest karo."
         )
-        reply = await ask_gemini_image(image_bytes, user_prompt, mime_type="image/jpeg")
+        append_memory(chat_id, "user", f"[Photo] {user_prompt}")
+        reply = await ask_gemini_media(media_bytes, user_prompt, mime_type="image/jpeg", chat_id=chat_id)
+        append_memory(chat_id, "model", reply)
         await send_reply_with_listen(chat_id, f"{BOT_NAME}: {reply}", reply_with_voice=False)
         return {"ok": True}
 
-    # 3. Image sent as Document
-    if "document" in msg and (msg["document"].get("mime_type") or "").startswith("image/"):
+    # 3. Document input (PDF or Image)
+    if "document" in msg:
         doc = msg["document"]
         file_id = doc["file_id"]
-        mime_type = doc.get("mime_type", "image/png")
+        mime_type = (doc.get("mime_type") or "").lower()
+        file_name = doc.get("file_name") or "document"
         caption = (msg.get("caption") or "").strip()
-        image_bytes = await download_telegram_file(file_id)
 
-        user_prompt = caption or (
-            "Is image/document ko analyze karo aur saari important details, numbers aur next step batao."
-        )
-        reply = await ask_gemini_image(image_bytes, user_prompt, mime_type=mime_type)
-        await send_reply_with_listen(chat_id, f"{BOT_NAME}: {reply}", reply_with_voice=False)
-        return {"ok": True}
+        if mime_type.startswith("image/") or mime_type == "application/pdf" or file_name.lower().endswith(".pdf"):
+            actual_mime = "application/pdf" if file_name.lower().endswith(".pdf") else (mime_type or "image/png")
+            media_bytes = await download_telegram_file(file_id)
+            user_prompt = caption or (
+                f"Is {file_name} ko carefully read aur analyze karo. Specs, flange/line size, prices, "
+                "dates, totals, ya key points Hinglish mein summarize karo aur next action do."
+            )
+            append_memory(chat_id, "user", f"[{file_name}] {user_prompt}")
+            reply = await ask_gemini_media(media_bytes, user_prompt, mime_type=actual_mime, chat_id=chat_id)
+            append_memory(chat_id, "model", reply)
+            await send_reply_with_listen(chat_id, f"{BOT_NAME}: {reply}", reply_with_voice=False)
+            return {"ok": True}
 
     # 4. Voice Note input
     if "voice" in msg:
@@ -225,16 +278,60 @@ async def telegram_webhook(request: Request):
 async def process_command(chat_id: str, text: str, reply_with_voice: bool = False):
     lower = text.lower().strip()
 
-    if lower in ("/start", "start"):
+    # Quick Menu Shortcuts
+    if lower in ("/start", "start", "menu"):
         greeting = (
-            f"{BOT_NAME}: Namaste Sir! Main ready hoon — Live Google Search, "
-            "screenshot/photo analysis, crisp female voice summaries, tasks/reminders, "
+            f"{BOT_NAME}: Namaste Sir! Main ready hoon — 24h memory, Live Search, "
+            "Photo & PDF analysis, crisp female voice summaries, Expense/Trade/Task sync, "
             "aur Email + WhatsApp draft approval sab on hai."
         )
-        await send_reply_with_listen(chat_id, greeting, reply_with_voice)
+        await send_reply_with_listen(chat_id, greeting, reply_with_voice, show_menu=True)
         return
 
-    # Edit existing pending draft if user asks to modify/change/subject/add
+    if "morning brief" in lower:
+        await sync_to_sheet("get_summary", {"type": "morning_brief"})
+        reply = await ask_gemini(
+            "Aaj ka crisp morning brief framing do: MNQ/MGC risk discipline, Brotek follow-up check, "
+            "aur personal tasks ka focus summary.",
+            use_search=True,
+            chat_id=chat_id,
+        )
+        append_memory(chat_id, "user", text)
+        append_memory(chat_id, "model", reply)
+        await send_reply_with_listen(chat_id, f"{BOT_NAME}: {reply}", reply_with_voice)
+        return
+
+    if "pending tasks" in lower:
+        await sync_to_sheet("get_summary", {"type": "pending_tasks"})
+        await send_reply_with_listen(
+            chat_id,
+            f"{BOT_NAME}: Sir, Sheet se pending tasks sync request bhej di hai. "
+            "Naya task jodne ke liye `task: ...` ya `business: ...` likhein.",
+            reply_with_voice,
+        )
+        return
+
+    if "today expense" in lower:
+        await sync_to_sheet("get_summary", {"type": "today_expense"})
+        await send_reply_with_listen(
+            chat_id,
+            f"{BOT_NAME}: Sir, aaj ke expenses ka sync request bhej diya hai. "
+            "Entry ke liye `expense: 450 petrol` likhein.",
+            reply_with_voice,
+        )
+        return
+
+    if "trading log" in lower:
+        await sync_to_sheet("get_summary", {"type": "trading_log"})
+        await send_reply_with_listen(
+            chat_id,
+            f"{BOT_NAME}: Sir, trading log summary sync kar di hai. "
+            "Trade jodne ke liye `log: MNQ long +180 rule followed` likhein.",
+            reply_with_voice,
+        )
+        return
+
+    # Edit existing pending draft
     active_draft_id = LAST_DRAFT_BY_CHAT.get(chat_id)
     if active_draft_id and active_draft_id in PENDING_DRAFTS and any(
         k in lower for k in ["subject", "edit", "badlo", "change", "jodo", "add", "naam", "last me", "neeche"]
@@ -244,6 +341,7 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
             "Is draft ko Sir ke instruction ke mutabik update karo. Clean format rakho.\n\n"
             f"Purana Draft:\n{prev['body']}\n\nInstruction: {text}",
             use_search=False,
+            chat_id=chat_id,
         )
         phone = extract_phone(text) or prev.get("phone", "")
         subject_line = prev.get("subject", "Follow-up")
@@ -259,6 +357,8 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
             prev["channel"] = "whatsapp"
 
         wa_url = build_whatsapp_link(strip_draft_wrapper(updated_body), phone)
+        append_memory(chat_id, "user", text)
+        append_memory(chat_id, "model", updated_body)
         await send_draft_buttons(
             chat_id,
             f"{BOT_NAME}: Draft update kar diya hai Sir:\n\n{updated_body}",
@@ -282,6 +382,7 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
                 "(bina extra markdown stars ke, seedha bhejne layak).\n"
                 f"Request: {text}",
                 use_search=False,
+                chat_id=chat_id,
             )
             subject_line = "WhatsApp Message"
         else:
@@ -290,6 +391,7 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
                 "Format: 'Subject: ...' aur neeche body.\n"
                 f"Request: {text}",
                 use_search=False,
+                chat_id=chat_id,
             )
             subject_line = "Follow-up from Brotek Industries"
             for line in draft_text.splitlines():
@@ -308,6 +410,8 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
         }
         LAST_DRAFT_BY_CHAT[chat_id] = draft_id
 
+        append_memory(chat_id, "user", text)
+        append_memory(chat_id, "model", draft_text)
         wa_url = build_whatsapp_link(strip_draft_wrapper(draft_text), phone)
         await send_draft_buttons(
             chat_id,
@@ -322,24 +426,35 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
             )
         return
 
-    # Task / Reminder / Note Sync
-    if any(
-        lower.startswith(p)
-        for p in ("business:", "personal:", "b:", "p:", "task:", "reminder:", "edit:", "done:")
-    ):
+    # Expense Sync
+    if lower.startswith(("expense:", "kharcha:")):
+        await sync_to_sheet("expense_log", {"text": text, "amount": extract_amount(text)})
+
+    # Trading Journal Sync
+    if lower.startswith(("log:", "trade:")):
+        await sync_to_sheet("trading_log", {"text": text})
+
+    # Task / Reminder / Business Follow-up / Note Sync
+    if lower.startswith((
+        "business:", "followup:", "personal:", "b:", "p:",
+        "task:", "reminder:", "edit:", "done:",
+    )):
         await sync_to_sheet("task_or_note", {"text": text})
 
-    reply = await ask_gemini(text, use_search=True)
+    reply = await ask_gemini(text, use_search=True, chat_id=chat_id)
+    append_memory(chat_id, "user", text)
+    append_memory(chat_id, "model", reply)
     await send_reply_with_listen(chat_id, f"{BOT_NAME}: {reply}", reply_with_voice)
 
 
-async def ask_gemini(prompt: str, use_search: bool = True) -> str:
+async def ask_gemini(prompt: str, use_search: bool = True, chat_id: str = "") -> str:
     if not GEMINI_API_KEY:
         return "GEMINI_API_KEY missing hai Sir."
+    mem_block = format_memory_block(chat_id) if chat_id else ""
     payload = {
         "contents": [{
             "role": "user",
-            "parts": [{"text": f"{SYSTEM_PROMPT}\n\nSir: {prompt}"}],
+            "parts": [{"text": f"{SYSTEM_PROMPT}\n\n{mem_block}Sir: {prompt}"}],
         }],
         "generationConfig": {
             "maxOutputTokens": 2048,
@@ -355,7 +470,7 @@ async def ask_gemini(prompt: str, use_search: bool = True) -> str:
             data = r.json()
             if "error" in data:
                 if use_search:
-                    return await ask_gemini(prompt, use_search=False)
+                    return await ask_gemini(prompt, use_search=False, chat_id=chat_id)
                 err = data["error"]
                 return f"Gemini error ({err.get('code')}): {err.get('message')}"
             parts = (
@@ -369,15 +484,21 @@ async def ask_gemini(prompt: str, use_search: bool = True) -> str:
         return f"Request error: {exc}"
 
 
-async def ask_gemini_image(image_bytes: bytes, prompt: str, mime_type: str = "image/jpeg") -> str:
+async def ask_gemini_media(
+    media_bytes: bytes,
+    prompt: str,
+    mime_type: str = "image/jpeg",
+    chat_id: str = "",
+) -> str:
     if not GEMINI_API_KEY:
         return "GEMINI_API_KEY missing hai Sir."
-    b64 = base64.b64encode(image_bytes).decode("utf-8")
+    mem_block = format_memory_block(chat_id) if chat_id else ""
+    b64 = base64.b64encode(media_bytes).decode("utf-8")
     payload = {
         "contents": [{
             "role": "user",
             "parts": [
-                {"text": f"{SYSTEM_PROMPT}\n\nSir ne ye image/screenshot bheja hai.\nRequest: {prompt}"},
+                {"text": f"{SYSTEM_PROMPT}\n\n{mem_block}Request: {prompt}"},
                 {"inline_data": {"mime_type": mime_type, "data": b64}},
             ],
         }],
@@ -387,21 +508,21 @@ async def ask_gemini_image(image_bytes: bytes, prompt: str, mime_type: str = "im
         },
     }
     try:
-        async with httpx.AsyncClient(timeout=45) as client:
+        async with httpx.AsyncClient(timeout=60) as client:
             r = await client.post(gemini_generate_url(), json=payload)
             data = r.json()
             if "error" in data:
                 err = data["error"]
-                return f"Gemini image error ({err.get('code')}): {err.get('message')}"
+                return f"Gemini media error ({err.get('code')}): {err.get('message')}"
             parts = (
                 data.get("candidates", [{}])[0]
                 .get("content", {})
                 .get("parts", [])
             )
             full_text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
-            return full_text or "Sir, image dekh liya par clear response generate nahi ho paaya."
+            return full_text or "Sir, file dekh liya par clear response generate nahi ho paaya."
     except Exception as exc:
-        return f"Image request error: {exc}"
+        return f"Media request error: {exc}"
 
 
 async def transcribe_with_gemini(audio_bytes: bytes) -> str:
@@ -473,18 +594,33 @@ async def send_whatsapp_ready(chat_id: str, text: str, wa_url: str):
         )
 
 
-async def send_reply_with_listen(chat_id: str, text: str, reply_with_voice: bool = False):
+async def send_reply_with_listen(
+    chat_id: str,
+    text: str,
+    reply_with_voice: bool = False,
+    show_menu: bool = False,
+):
     chunks = split_chunks(text)
     vid = str(uuid.uuid4())[:8]
     VOICE_CACHE[vid] = text[:3500]
-    markup = {"inline_keyboard": [[{"text": "🔊 Suno", "callback_data": f"listen:{vid}"}]]}
+    inline_markup = {"inline_keyboard": [[{"text": "🔊 Suno", "callback_data": f"listen:{vid}"}]]}
 
     async with httpx.AsyncClient(timeout=20) as client:
         for i, chunk in enumerate(chunks):
             payload = {"chat_id": chat_id, "text": chunk}
             if i == len(chunks) - 1:
-                payload["reply_markup"] = markup
+                payload["reply_markup"] = inline_markup
             await client.post(f"{TG_API}/sendMessage", json=payload)
+
+        if show_menu:
+            await client.post(
+                f"{TG_API}/sendMessage",
+                json={
+                    "chat_id": chat_id,
+                    "text": "Quick Menu ready hai Sir:",
+                    "reply_markup": QUICK_MENU_MARKUP,
+                },
+            )
 
     if reply_with_voice:
         await send_voice(chat_id, text)
