@@ -7,7 +7,7 @@ import urllib.parse
 import uuid
 import edge_tts
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from gtts import gTTS
 
 app = FastAPI()
@@ -18,6 +18,7 @@ ALLOWED_CHAT_ID = str(os.getenv("ALLOWED_CHAT_ID", "")).strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 APPS_SCRIPT_WEBHOOK = os.getenv("APPS_SCRIPT_WEBHOOK", "").strip()
+CRON_SECRET = os.getenv("CRON_SECRET", "").strip()
 
 AIRA_VOICE = os.getenv("AIRA_VOICE", "hi-IN-SwaraNeural").strip()
 AIRA_VOICE_RATE = os.getenv("AIRA_VOICE_RATE", "+20%").strip()
@@ -25,13 +26,15 @@ AIRA_VOICE_PITCH = os.getenv("AIRA_VOICE_PITCH", "+2Hz").strip()
 
 MEMORY_TTL_SECONDS = 24 * 60 * 60
 MAX_MEMORY_TURNS = 10
-MAX_ATTACHMENT_BYTES = 6 * 1024 * 1024  # ~6MB safe limit for Apps Script JSON
+MAX_ATTACHMENT_BYTES = 6 * 1024 * 1024
+MARKET_COOLDOWN_SECONDS = 1800
 
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 PENDING_DRAFTS = {}
 LAST_DRAFT_BY_CHAT = {}
-LAST_ATTACHMENT_BY_CHAT = {}  # chat_id -> {"file_name", "mime_type", "base64", "ts"}
+LAST_ATTACHMENT_BY_CHAT = {}
+LAST_MARKET_ALERT = {}
 VOICE_CACHE = {}
 CHAT_MEMORY = {}
 
@@ -44,12 +47,17 @@ QUICK_MENU_MARKUP = {
 }
 
 SYSTEM_PROMPT = f"""
-Tum {BOT_NAME} ho — Sir ki smart, warm, aesthetic personal AI assistant.
+Tum {BOT_NAME} ho — Sir ki smart, warm, aesthetic personal AI assistant aur Brotek AI Manager.
 Hamesha "Sir" bolkar baat karo. Hinglish mein clear, natural aur complete jawab do.
 Pichhle 24 hours ke context ko dhyan mein rakho agar Sir follow-up ya edit poochein.
-Jab Google Search, image, ya PDF ka data mile, uske key numbers, levels, errors, specs ya dates zaroor include karo aur end mein main takeaway do.
 
-Safety rule: Email send, quote send, ya external message bina Sir ke explicit Approve aur valid email ID ke kabhi mat karo.
+Trading Desk Rules (Gold/MGC & MNQ):
+1. Kabhi blind buy/sell signal mat do jab tak live OHLC/chart aur risk context clear na ho.
+2. Har analysis mein Bias, Key Levels (Support/Resistance/VWAP/Session High-Low), News Risk, Invalidation aur Position Sizing note do.
+3. High-impact news (CPI, FOMC, NFP, rates) ke waqt "High Volatility / Wait for confirmation" flag do.
+4. Bina actual CSV/OHLC/backtest report ke kabhi win-rate, PnL ya 1-5 saal ka backtest claim mat karo; setup unclear ho to "NO TRADE" bolo.
+
+Safety Rule: Email send, quote send, ya external message bina Sir ke explicit Approve aur valid email ID ke kabhi mat karo.
 """
 
 
@@ -151,6 +159,32 @@ async def root():
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
     return {"status": "ok", "assistant": BOT_NAME, "model": GEMINI_MODEL, "voice": AIRA_VOICE, "rate": AIRA_VOICE_RATE}
+
+
+@app.post("/market-check")
+async def market_check(request: Request, x_cron_secret: str = Header(default="")):
+    if CRON_SECRET and x_cron_secret != CRON_SECRET:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    body = await request.json()
+    tf = str(body.get("tf", "15m")).strip() or "15m"
+    chat_id = ALLOWED_CHAT_ID
+    if not chat_id:
+        return {"ok": False, "reason": "ALLOWED_CHAT_ID missing"}
+
+    now = time.time()
+    if now - LAST_MARKET_ALERT.get(tf, 0) < MARKET_COOLDOWN_SECONDS:
+        return {"ok": True, "skipped": "cooldown"}
+
+    prompt = (
+        f"Gold (MGC) aur MNQ ke liye {tf} news + macro check karo. "
+        "Sirf alert-only brief do (no blind buy/sell call): Bias, Key Levels, News Risk, Invalidation."
+    )
+    reply = await ask_gemini(prompt, use_search=True, chat_id=chat_id)
+    LAST_MARKET_ALERT[tf] = now
+    append_memory(chat_id, "model", f"[{tf} Desk] {reply}")
+    await send_reply_with_listen(chat_id, f"{BOT_NAME} ({tf} Desk): {reply}", reply_with_voice=False)
+    return {"ok": True}
 
 
 @app.post("/webhook")
@@ -292,7 +326,7 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
         return
 
     if "morning brief" in lower:
-        await sync_to_sheet("get_summary", {"type": "morning_brief"})
+        await sync_to_sheet("get_summary", {"type": "morning_brief", "chat_id": chat_id})
         reply = await ask_gemini("Aaj ka crisp morning brief framing do: MNQ/MGC risk, Brotek follow-ups, aur personal tasks.", True, chat_id)
         append_memory(chat_id, "user", text)
         append_memory(chat_id, "model", reply)
@@ -300,26 +334,26 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
         return
 
     if "pending tasks" in lower:
-        await sync_to_sheet("get_summary", {"type": "pending_tasks"})
+        await sync_to_sheet("get_summary", {"type": "pending_tasks", "chat_id": chat_id})
         await send_reply_with_listen(chat_id, f"{BOT_NAME}: Sir, Sheet se pending tasks sync bhej diya hai.", reply_with_voice)
         return
 
     if "today expense" in lower:
-        await sync_to_sheet("get_summary", {"type": "today_expense"})
+        await sync_to_sheet("get_summary", {"type": "today_expense", "chat_id": chat_id})
         await send_reply_with_listen(chat_id, f"{BOT_NAME}: Sir, aaj ke expenses sync bhej diya hai.", reply_with_voice)
         return
 
     if "trading log" in lower:
-        await sync_to_sheet("get_summary", {"type": "trading_log"})
+        await sync_to_sheet("get_summary", {"type": "trading_log", "chat_id": chat_id})
         await send_reply_with_listen(chat_id, f"{BOT_NAME}: Sir, trading log sync bhej diya hai.", reply_with_voice)
         return
 
-    # Edit / attach email ID to active draft
+    # Edit / attach email ID to active draft (explicit edit verbs only)
     active_draft_id = LAST_DRAFT_BY_CHAT.get(chat_id)
     new_email = extract_email(text)
     if active_draft_id and active_draft_id in PENDING_DRAFTS and (
-        new_email
-        or any(k in lower for k in ["subject", "edit", "badlo", "change", "jodo", "add", "attach", "naam", "last me", "neeche"])
+        lower.startswith(("to:", "subject:", "edit:", "draft edit"))
+        or any(k in lower for k in ["draft badlo", "draft edit", "subject change", "attach karo", "ye mail id"])
     ):
         prev = PENDING_DRAFTS[active_draft_id]
         if new_email:
@@ -327,7 +361,7 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
         if "attach" in lower and not prev.get("attachment"):
             prev["attachment"] = get_last_attachment(chat_id)
 
-        if not (new_email and len(text.split()) <= 2):
+        if not new_email:
             updated_body = await ask_gemini(
                 f"Is draft ko Sir ke instruction ke mutabik update karo.\nPurana Draft:\n{prev['body']}\n\nInstruction: {text}",
                 use_search=False,
@@ -349,12 +383,17 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
         )
         return
 
-    # Quote / Email / WhatsApp Draft Flow
-    is_whatsapp = any(k in lower for k in ["whatsapp", "wa ", "wp ", "msg bhej", "message bhej"])
-    is_quote = any(k in lower for k in ["quote", "quotation", "cmf", "flow meter"])
-    is_email = any(k in lower for k in ["draft", "mail bhej", "email bhej", "reply kar", "email kar", "send mail"])
-
-    if is_whatsapp or is_quote or is_email:
+    # Strict Draft / Quote / Email / WhatsApp Flow (no accidental triggers on "cmf" or "flow meter")
+    has_explicit_draft_verb = any(
+        k in lower for k in [
+            "draft ", "draft:", "mail bhej", "email bhej", "email to", "send mail",
+            "send email", "quote to", "send quote", "whatsapp draft", "wa draft",
+            "msg bhej", "message bhej",
+        ]
+    )
+    if has_explicit_draft_verb:
+        is_whatsapp = any(k in lower for k in ["whatsapp", "wa draft", "msg bhej", "message bhej"])
+        is_quote = any(k in lower for k in ["quote to", "send quote", "quotation"])
         channel = "whatsapp" if is_whatsapp else ("quote" if is_quote else "email")
         to_email = extract_email(text)
         phone = extract_phone(text)
