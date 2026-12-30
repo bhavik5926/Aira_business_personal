@@ -319,7 +319,7 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
     if lower in ("/start", "start", "menu"):
         await send_reply_with_listen(
             chat_id,
-            f"{BOT_NAME}: Namaste Sir! 24h memory, Photo/PDF analysis, Email + Attachment, Brotek Quote approval, aur WhatsApp draft sab ready hain.",
+            f"{BOT_NAME}: Namaste Sir! 24h memory, Photo/PDF analysis, Email + Attachment, Brotek Quote approval, WhatsApp draft, aur Sheet CRM setup sab ready hain.",
             reply_with_voice,
             show_menu=True,
         )
@@ -347,6 +347,29 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
         await sync_to_sheet("get_summary", {"type": "trading_log", "chat_id": chat_id})
         await send_reply_with_listen(chat_id, f"{BOT_NAME}: Sir, trading log sync bhej diya hai.", reply_with_voice)
         return
+
+    # Google Sheet headers setup via Telegram link
+    # Format: sheet: <google_sheet_url> | <TabName> | Col1, Col2, Col3
+    if lower.startswith("sheet:") and "docs.google.com/spreadsheets/d/" in text:
+        m = re.search(r"/d/([a-zA-Z0-9_-]+)", text)
+        if m:
+            sheet_id = m.group(1)
+            parts = [p.strip() for p in text.split("|")]
+            tab_name = parts[1] if len(parts) > 1 and parts[1] else "Leads"
+            headers = [h.strip() for h in parts[2].split(",") if h.strip()] if len(parts) > 2 else [
+                "Date", "Client Name", "Phone", "Project", "Budget", "Status", "Next Follow-up"
+            ]
+            resp = await sync_to_sheet(
+                "update_sheet_headers",
+                {"sheet_id": sheet_id, "tab": tab_name, "headers": headers},
+            )
+            status_msg = (
+                f"Sir, '{tab_name}' tab ke headers set ho gaye hain."
+                if resp.get("ok")
+                else "Sir, Sheet update confirm nahi hua — Apps Script deployment check karein."
+            )
+            await send_text(chat_id, f"{BOT_NAME}: {status_msg}")
+            return
 
     # Edit / attach email ID to active draft (explicit edit verbs only)
     active_draft_id = LAST_DRAFT_BY_CHAT.get(chat_id)
@@ -383,7 +406,7 @@ async def process_command(chat_id: str, text: str, reply_with_voice: bool = Fals
         )
         return
 
-    # Strict Draft / Quote / Email / WhatsApp Flow (no accidental triggers on "cmf" or "flow meter")
+    # Strict Draft / Quote / Email / WhatsApp Flow
     has_explicit_draft_verb = any(
         k in lower for k in [
             "draft ", "draft:", "mail bhej", "email bhej", "email to", "send mail",
